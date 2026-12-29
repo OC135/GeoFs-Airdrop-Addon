@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Airdrop
 // @namespace    https://github.com/OC135/geofs-airdrop
-// @version      1.3.1
+// @version      1.4.2
 // @description  ほかのプレイヤーの機体に搭乗し、投下ボタンで自機をパレットごと空中投下する。パラシュートで降下し、着地するとパラシュートが前後に倒れて消える。このアドオンを入れている人どうしは、相手のパラシュートも見える
 // @match        https://geo-fs.com/geofs.php*
 // @match        https://*.geo-fs.com/geofs.php*
@@ -24,8 +24,6 @@
         // 寸法(m)。モデルの原点から、前・上・右をプラスとする
         apex: [-0.1, 3.38],       // 吊りひもの頂点 [前後, 高さ]。パラシュートはここを支点にして倒れる
         bottom: -0.942,           // パレットの底の高さ
-        deck: -0.849,             // 車両が載る床の高さ
-        front: 2.48, rear: -2.68, halfWidth: 1.27,
         // このモデルが想定している車両(高機動車)の startAltitude。違う高さの機体で乗ったときは、その差だけパレットを上下にずらす
         baseStartAltitude: 0.9,
     };
@@ -34,6 +32,7 @@
     const EXIT_ACCEL = 6;         // 機体の後ろへ滑り出る加速度(m/s²)
     const DESCENT_SPEED = 7;      // パラシュートで降りる速さ(m/s)。小さくするとゆっくりになる
     const DRIFT_SEC = 2.5;        // 前向きの速度が弱まる速さ(秒)。大きくすると、投下した方向へ遠くまで流れる
+    const SKID_DECEL = 15;        // 低空で投下して、速度が残ったまま接地したときの減速(m/s²)。小さくすると長く滑る
     const LEVEL_SEC = 1.5;        // 投下したときの上下角度が水平に戻る速さ(秒)
     const INFLATE_SEC = 1.5;      // 機体から出たあと、パラシュートが開くまでの時間(秒)
     const FALL_SEC = 1.6;         // 着地してから、パラシュートが地面に倒れるまでの時間(秒)
@@ -70,11 +69,12 @@
 
     /* ------------------------------------------------------------------ *
      *  状態
-     *    idle       : 何もしていない(着地後もここに戻る)
+     *    idle       : 何もしていない
      *    boarding   : 搭乗する相手の近くへ移動し、相手のデータを待っている
      *    riding     : 搭乗中
      *    exiting    : 投下され、機体の後ろへ滑り出ている
      *    descending : パラシュートで降下中
+     *    landed     : 接地した。止まってから PALLET_SEC 秒たつと、自機を物理演算に返して idle に戻る
      * ------------------------------------------------------------------ */
     let phase = "idle";
     let ride = null;      // { id, name, home, since, pose, velocity, ... }
@@ -85,9 +85,13 @@
 
     function setPhase(next, message) {
         phase = next;
-        // 投下や着地がほかの人に早く伝わるように、次の送信を待たずに送る
-        if (pallet && !aboard() && multiplayer.nextUpdateTime) multiplayer.nextUpdateTime = Date.now() - 1;
+        if (pallet && !aboard()) sendSoon();
         onChange(message || "");
+    }
+
+    // 投下や着地がほかの人に早く伝わるように、次の送信を待たずに送る
+    function sendSoon() {
+        if (multiplayer.nextUpdateTime) multiplayer.nextUpdateTime = Date.now() - 1;
     }
 
     /* ------------------------------------------------------------------ *
@@ -95,8 +99,8 @@
      * ------------------------------------------------------------------ */
     class Pallet {
         constructor() {
-            this.landed = false;
-            this.time = 0;            // 着地してからの秒数
+            this.landed = false;      // 接地して止まった
+            this.time = 0;            // 止まってからの秒数
             this.chutesGone = false;
             this.visible = false;
             this.lla = null;
@@ -172,16 +176,6 @@
                 }
             }
             return this.time >= Math.max(PALLET_SEC, chuteEnd);
-        }
-
-        // lla の真下に床があれば、床の高さ。なければ null
-        deckAltitudeAt(lla) {
-            if (!this.landed || !this.lla) return null;
-            const d = lla2xyz(V3.sub([lla[0], lla[1], lla[2]], this.lla), this.lla);
-            const h = this.htr[0] * RAD;
-            const ahead = d[0] * Math.sin(h) + d[1] * Math.cos(h), right = d[0] * Math.cos(h) - d[1] * Math.sin(h);
-            if (ahead > PALLET.front || ahead < PALLET.rear || Math.abs(right) > PALLET.halfWidth) return null;
-            return this.lla[2] + PALLET.deck + ahead * Math.tan(-this.htr[1] * RAD) + right * Math.tan(this.htr[2] * RAD);
         }
 
         destroy() { this.model.destroy(); }
@@ -268,10 +262,20 @@
     const aircraftName = (u) => (u.aircraftName && u.aircraftName !== "unknown" ? u.aircraftName : "不明な機体");
     const lastKnown = (u) => u.__airdropCo || (u.lastUpdate && u.lastUpdate.co);
 
+    /*  GeoFSは、相手の向きも「その瞬間の回転の速さ」から先読みして描く。地上を走る車両は段差で細かく揺れるので、
+     *  先読みした向きは何十度もずれることがある。実際に届いた向きから大きく離れたら、届いた向きを使う
+     */
+    function steady(drawn, sent) {
+        if (!sent) return drawn;
+        const pose = drawn.slice(0, 6);
+        for (const i of [3, 4, 5]) if (!(Math.abs(fixAngle(pose[i] - sent[i])) < 8)) pose[i] = sent[i];
+        return pose;
+    }
+
     // 相手の今の位置と姿勢 [緯度, 経度, 高度, 方位, 上下, 傾き]
     function poseOf(user) {
-        if (user.model && user.currentInterpolatedCoord) return user.currentInterpolatedCoord;   // 画面に描かれている位置
         const last = user.lastUpdate;
+        if (user.model && user.currentInterpolatedCoord) return steady(user.currentInterpolatedCoord, last && last.co);   // 画面に描かれている位置
         if (!isLive(user) || !last || !last.ve) return lastKnown(user);
         const elapsed = Math.min(3000, Math.max(0, multiplayer.getServerTime() - last.ti));
         return last.co.map((v, i) => (i < 3 ? v + (last.ve[i] || 0) * elapsed : v));
@@ -301,10 +305,11 @@
         const sharing = multiplayer.flightSharing && multiplayer.flightSharing.status;
         if (sharing) return onChange("操縦の共有中は搭乗できません。");
         if (flight.recorder && flight.recorder.playing) return onChange("リプレイの再生中は搭乗できません。");
-        if (phase === "exiting" || phase === "descending") return onChange("降下が終わってから搭乗してください。");
+        if (carried() && !aboard()) return onChange("降下が終わってから搭乗してください。");
         const inst = own();
         // 乗り換えるときは、最初に搭乗した場所を覚えたままにする
         const home = carried() ? ride.home : homeCoordinates(inst);
+        guard = null;
         removePallet();
         pallet = new Pallet();
         ride = { id: String(user.id), name: userName(user), aircraft: aircraftName(user), home, since: Date.now(), radius: 0 };
@@ -353,6 +358,11 @@
         if (phase !== "riding") return;
         ride.exitTime = 0;
         ride.exitHtr = [ride.pose[3], ride.pose[4], 0];   // 投下した瞬間の機首の上下角度で出る
+        // 地上を走っている相手から降りるときは、相手の揺れを引き継がず、地面の傾きに合わせて出る
+        const ground = terrainAt(ride.pose);
+        if (ground !== null && ride.pose[2] - ground < 6 && V3.length(ride.velocity) < 45) ride.exitHtr = slopeHtr(ride.pose, ride.pose[3]);
+        ride.htr = ride.exitHtr.slice();
+        ride.position = ride.pose.slice(0, 3);
         ride.velocity[2] = 0;                             // 上昇・下降の速度は入れない
         ride.exitLength = Math.min(35, Math.max(8, ride.radius || 15));
         controls.throttle = 0;
@@ -369,18 +379,22 @@
         ride.pose = offset(ride.pose, V3.scale(ride.velocity, dt));
         const forward = forwardOf(ride.exitHtr);
         const slid = EXIT_ACCEL * ride.exitTime * ride.exitTime / 2, slidSpeed = EXIT_ACCEL * ride.exitTime;
-        const position = offset(ride.pose, V3.add(V3.scale(forward, -slid), [0, 0, CARGO_HEIGHT]));
-        const flat = V3.scale([forward[0], forward[1], 0], -slidSpeed);
-        moveDrop(position, ride.exitHtr, V3.add(ride.velocity, flat));
+        ride.position = offset(ride.pose, V3.add(V3.scale(forward, -slid), [0, 0, CARGO_HEIGHT]));
+        // 地面すれすれや地上では、地面の上を滑って機体の外へ出る(出きるまでは着地させない)
+        const rest = restHeight(ride.position), grounded = ride.position[2] <= rest;
+        if (grounded) {
+            ride.position[2] = rest;
+            settleOnSlope(dt);
+        }
+        const flat = V3.add(ride.velocity, V3.scale([forward[0], forward[1], 0], -slidSpeed));
+        placeDrop(flat);
         pallet.inflate(0);
-        if (phase !== "exiting" || slid < ride.exitLength) return;
+        if (slid < ride.exitLength) return;
 
-        // ここから降下。機体と同じ方向への速度を引き継ぐ。後ろ向きにはしない
+        // ここから降下。機体と同じ方向への速度を引き継ぐ。空中では後ろ向きにはしない
         const speed = Math.hypot(ride.velocity[0], ride.velocity[1]);
         const kept = speed > 1 ? Math.max(0, speed - slidSpeed) / speed : 0;
-        ride.velocity = [ride.velocity[0] * kept, ride.velocity[1] * kept, 0];
-        ride.position = position;
-        ride.htr = ride.exitHtr.slice();
+        ride.velocity = grounded ? flat : [ride.velocity[0] * kept, ride.velocity[1] * kept, 0];
         ride.dropTime = 0;
         setPhase("descending");
     }
@@ -391,18 +405,25 @@
         const v = ride.velocity;
         ride.velocity = [v[0] * slow, v[1] * slow, v[2] + (-DESCENT_SPEED - v[2]) * (1 - Math.exp(-dt))];
         ride.htr[1] *= Math.exp(-dt / LEVEL_SEC);
+        const height = ride.position[2];
         ride.position = offset(ride.position, V3.scale(ride.velocity, dt));
         pallet.inflate(openness(ride.dropTime));
-        moveDrop(ride.position, ride.htr, ride.velocity);
+        const rest = restHeight(ride.position);
+        if (rest === -Infinity) ride.position[2] = height;   // 地面の高さが分かるまでは、降りずに待つ
+        if (ride.position[2] > rest) return placeDrop(ride.velocity);
+        readyToDrive(own());
+        setPhase("landed");
+        stepLanded(0);
     }
 
-    // 自機とパレットを一緒に動かす。パレットの底が地面に届いたら着地
-    function moveDrop(position, htr, velocity) {
-        pallet.place(position, htr, ownLift());
-        const ground = groundAt(position);
-        if (pallet.lla[2] + PALLET.bottom <= ground) return land(position, htr, ground);
-        poseOwn(position, htr, velocity);
+    // 自機とパレットを一緒に動かす
+    function placeDrop(velocity) {
+        pallet.place(ride.position, ride.htr, ownLift());
+        poseOwn(ride.position, ride.htr, velocity);
     }
+
+    // パレットの底が地面に着くときの、自機の高さ
+    const restHeight = (lla) => groundAt(lla) - PALLET.bottom - ownLift();
 
     /*  地面(空母などの物体を含む)の高さ。地形がまだ読み込まれていなければ null。
      *  geofs.getGroundAltitude は、遠くへ移動した直後に移動前の高さを返すことがあるので使わない
@@ -410,42 +431,175 @@
     function terrainAt(lla) {
         const object = geofs.objects && geofs.objects.getAltitudeAtLocation && geofs.objects.getAltitudeAtLocation(lla);
         if (object && object.location) return object.location[2];
-        const scene = geofs.api.viewer.scene, point = Cesium.Cartographic.fromDegrees(lla[1], lla[0], Math.max(lla[2], 1));
-        const height = geofs.api.gts ? geofs.api.gts.getHeight(point, scene) : scene.globe.getHeight(point);
-        return typeof height === "number" && height > -1000 ? height : null;
+        const scene = geofs.api.viewer.scene;
+        // 地形データの継ぎ目(縦・横・斜め)の真上では高さを取れないことがあるので、そのときは約1mずらして調べ直す
+        for (const [north, east] of [[0, 0], [1e-5, 0], [0, 1e-5], [-1e-5, -2e-5]]) {
+            const point = Cesium.Cartographic.fromDegrees(lla[1] + east, lla[0] + north, Math.max(lla[2], 1));
+            const height = geofs.api.gts ? geofs.api.gts.getHeight(point, scene) : scene.globe.getHeight(point);
+            if (typeof height === "number" && height > -1000) return height;
+        }
+        return null;
     }
-    // 地形がないうちは着地させない
-    const groundAt = (lla) => { const height = terrainAt(lla); return height === null ? -500 : height; };
+    /*  投下した自機の下の地面の高さ。画面の地形から取れないときは、
+     *    1. 直前(1秒以内)に取れた高さ … 継ぎ目に乗っただけのとき
+     *    2. 問い合わせておいた高さ     … 地形がまだ読み込まれていないとき
+     *  の順に使う。どちらもなければ -Infinity。飛行場では地形が平らにならされていて、2 とは数m違うことがある
+     */
+    function groundAt(lla) {
+        const height = terrainAt(lla), now = Date.now();
+        if (height !== null) {
+            ride.seen = height;
+            ride.seenAt = now;
+            return height;
+        }
+        if (now - (ride.seenAt || 0) < 1000) return ride.seen;
+        return typeof ride.ground === "number" ? ride.ground : -Infinity;
+    }
+
+    /*  地面の正確な高さを、約1秒ごとに問い合わせておく(画面の地形の読み込みとは別に届く)。
+     *  地面の高さが分からないまま降りると地下に潜り、地下からは地形が読み込まれないので、抜け出せなくなる
+     */
+    function askGround() {
+        const asked = ride, now = Date.now();
+        if (asked.asking || now - (asked.askedAt || 0) < 1000 || !geofs.api.getGuarantiedGroundAltitude) return;
+        asked.asking = true;
+        asked.askedAt = now;
+        geofs.api.getGuarantiedGroundAltitude([ride.position[0], ride.position[1], 0]).then((result) => {
+            const height = result && result[0] && result[0].height;
+            if (typeof height === "number") asked.ground = height;
+        }).catch(() => {}).then(() => { asked.asking = false; });
+    }
 
     /* ------------------------------------------------------------------ *
      *  着地
      * ------------------------------------------------------------------ */
-    // 地面の傾きに合わせた姿勢
+    // 地面の傾きに合わせた姿勢。高さを取れない点があれば、反対側の点と中央との差で代用する
     function slopeHtr(position, heading) {
-        const h = heading * RAD, sample = (ahead, right) => groundAt(
-            offset(position, [ahead * Math.sin(h) + right * Math.cos(h), ahead * Math.cos(h) - right * Math.sin(h), 0]));
-        const pitch = Math.atan2(sample(2, 0) - sample(-2, 0), 4) / RAD, roll = Math.atan2(sample(0, 1) - sample(0, -1), 2) / RAD;
-        const ok = (a) => isFinite(a) && Math.abs(a) < 35;
-        return [heading, ok(pitch) ? -pitch : 0, ok(roll) ? roll : 0];
+        const h = heading * RAD, centre = terrainAt(position);
+        const rise = (ahead, right) => {
+            const height = terrainAt(offset(position, [ahead * Math.sin(h) + right * Math.cos(h), ahead * Math.cos(h) - right * Math.sin(h), 0]));
+            return height === null || centre === null ? null : height - centre;
+        };
+        const slope = (plus, minus, distance) => {
+            if (plus === null && minus === null) return 0;
+            const mean = plus === null ? -minus : minus === null ? plus : (plus - minus) / 2;
+            const angle = Math.atan2(mean, distance) / RAD;
+            return Math.abs(angle) < 60 ? angle : 0;
+        };
+        return [heading, -slope(rise(2, 0), rise(-2, 0), 2), slope(rise(0, 1), rise(0, -1), 1)];
     }
 
-    function land(position, htr, ground) {
-        const inst = own(), level = slopeHtr(position, htr[0]);
-        const spot = [position[0], position[1], ground - PALLET.bottom - pallet.lift];
-        poseOwn(spot, level, [0, 0, 0]);
-        pallet.place(spot, level, pallet.lift);
-        pallet.inflate(1);
-        pallet.landed = true;
+    // 地面の傾きになじませる
+    function settleOnSlope(dt) {
+        const slope = slopeHtr(ride.position, ride.htr[0]), rate = 1 - Math.exp(-dt / 0.15);
+        ride.htr = ride.htr.map((v, i) => v + (slope[i] - v) * rate);
+    }
 
-        // ここから先は、自機をGeoFSの物理演算に返す
+    /*  接地してからパレットが消えるまで。この間は物理演算を使わず、毎フレーム地面の高さに合わせ直す。
+     *  着地した直後は地形の細かいデータが読み込まれて地面の高さが変わることがあり、物理演算に任せると
+     *  車両が地面にめり込んで弾き飛ばされてしまうため
+     */
+    function stepLanded(dt) {
+        const [east, north] = ride.velocity, speed = Math.hypot(east, north);
+        const slower = Math.max(0, speed - SKID_DECEL * dt), ratio = speed > 0 ? slower / speed : 0;
+        ride.velocity = [east * ratio, north * ratio, 0];
+        ride.position = offset(ride.position, V3.scale(ride.velocity, dt));
+        const rest = restHeight(ride.position);
+        if (rest !== -Infinity) {
+            ride.position[2] = rest;
+            settleOnSlope(dt);
+        }
+        placeDrop(ride.velocity);
+        if (!pallet.landed) {
+            ride.dropTime += dt;
+            pallet.inflate(openness(ride.dropTime));
+            if (slower > 1 || ride.dropTime < INFLATE_SEC) return;   // 止まって、パラシュートが開ききってから倒す
+            ride.velocity = [0, 0, 0];
+            pallet.landed = true;
+            sendSoon();
+            return;
+        }
+        const finished = pallet.update(dt);
+        if (pallet.chutesGone) zoom.restore();
+        // 物理演算には読み込まれた地形が必要なので、少しの間は待つ
+        if (finished && rest !== -Infinity && (terrainAt(ride.position) !== null || pallet.time > 10)) handOver();
+    }
+
+    // パレットを片付けて、自機をGeoFSの物理演算に返す
+    function handOver() {
+        const inst = own(), ground = groundAt(ride.position);
+        const spot = [ride.position[0], ride.position[1], ground + (inst.definition.startAltitude || PALLET.baseStartAltitude)];
+        poseOwn(spot, slopeHtr(spot, ride.htr[0]), [0, 0, 0]);
+        restartPhysics(ground);
+        // 翼のある機体は、離陸を妨げないように短くする
+        const watch = inst.airfoils && inst.airfoils.length ? 4000 : GUARD_MS;
+        guard = { until: Date.now() + watch, lla: spot, heading: ride.htr[0], height: 0, holdUntil: 0, times: 0 };
+        removePallet();
+        ride = null;
+        setPhase("idle", "走り出せます。");
+    }
+
+    /*  走り出してからしばらくの間、車両が弾き飛ばされていないか見張る。
+     *  走行中に地形の細かいデータが読み込まれて地面が動くと、めり込んだ車両が激しく回転することがあるので、
+     *  その場合は直前の位置で地面に置き直す
+     */
+    const GUARD_MS = 30000;
+    let guard = null;   // { until, lla, heading, height: 最後に正常だった位置・方位・地面からのずれ, holdUntil: この時刻まで地面に固定, times: 置き直した回数 }
+
+    function watchCar() {
+        if (Date.now() > guard.until) { guard = null; return; }
+        const inst = own(), body = inst.rigidBody, lla = inst.llaLocation, startAltitude = inst.definition.startAltitude || PALLET.baseStartAltitude;
+        const ground = terrainAt(V3.isValid(lla) ? lla : guard.lla);
+        const numbers = [...lla, ...inst.htr, ...body.v_linearVelocity, ...body.v_angularVelocity];
+        const height = ground === null ? guard.height : lla[2] - ground - startAltitude;   // 正しい高さからのずれ
+        const wild = !numbers.every((v) => isFinite(v))
+            || Math.hypot(body.v_angularVelocity[0], body.v_angularVelocity[1]) > 2    // 縦や横の激しい回転
+            || Math.abs(body.v_angularVelocity[2]) > 2.5                               // 水平の激しい回転(普通のハンドル操作は1くらいまで)
+            || body.v_linearVelocity[2] > 8                                            // 打ち上げ
+            || inst.object3d.getWorldFrame()[2][2] < 0.3                               // 横転
+            || height < -1.5 || (height > 1.5 && height - guard.height > 1);           // 地面の下・一瞬で浮いた
+        if (!wild && !inst.crashed) {
+            guard.lla = lla.slice(0, 3);
+            guard.heading = inst.htr[0];
+            guard.height = height;
+            return;
+        }
+        // 地面に置き直して、少しの間固定する。繰り返すときは固定する時間を延ばす(最長2秒)
+        guard.times++;
+        guard.holdUntil = Date.now() + Math.min(2000, 300 * guard.times);
+        guard.height = 0;
+        if (inst.crashed) {
+            inst.crashed = inst.crashNotified = false;
+            if (ui.hideCrashNotification) ui.hideCrashNotification();
+            if (!inst.engine.on) readyToDrive(inst);
+        }
+        holdCar();
+    }
+
+    // 地面に固定している間の処理。固定が終わったら物理演算を始め直す
+    function holdCar() {
+        const base = terrainAt(guard.lla);
+        if (base === null) return;
+        const spot = [guard.lla[0], guard.lla[1], base + (own().definition.startAltitude || PALLET.baseStartAltitude)];
+        poseOwn(spot, slopeHtr(spot, guard.heading), [0, 0, 0]);
+        if (Date.now() < guard.holdUntil) return;
+        guard.holdUntil = 0;
+        restartPhysics(base);
+    }
+
+    // 地面に置いた自機の物理演算を、止まった状態から始める
+    function restartPhysics(ground) {
+        const inst = own();
         inst.rigidBody.reset();
+        inst.rigidBody.clearImpulseQueue();
         flight.reset(ground);
         flight.elevationAtPreviousLocation = ground;
         geofs.groundElevation = ground;
         (inst.collisionPoints || []).forEach((p) => { p.lastGroundAltitude = ground; p.wrongAltitudeTries = 0; });
-        readyToDrive(inst);
-        ride = null;
-        setPhase("idle", "着地しました。");
+        // このあと地面の高さが変わっても、GeoFS本体が車両の高さを合わせ直すようにする(場所を移動した直後と同じ状態)
+        inst.groundContact = true;
+        inst.absoluteStartAltitude = false;
+        if (geofs.probeTerrain) geofs.probeTerrain();
     }
 
     // すぐに走り出せる状態にする(ブレーキを解除し、エンジンが止まっていればかける)
@@ -482,15 +636,11 @@
     }
 
     function step(dt) {
-        if (aboard()) stepRide();
-        else if (phase === "exiting") stepExit(dt);
+        if (aboard()) return stepRide();
+        if (ride && ride.position) askGround();
+        if (phase === "exiting") stepExit(dt);
         else if (phase === "descending") stepDescent(dt);
-        else if (pallet && pallet.landed) {
-            const finished = pallet.update(dt);
-            if (pallet.chutesGone) zoom.restore();
-            // パレットを消すと床の当たり判定もなくなり、車両は地面に直接載る
-            if (finished) removePallet();
-        }
+        else if (phase === "landed") stepLanded(dt);
     }
 
     /* ------------------------------------------------------------------ *
@@ -505,8 +655,7 @@
     function dropSignal() {
         if (!pallet || aboard()) return null;
         if (phase === "exiting") return [EXITING, round(ride.exitTime, 2), round(pallet.lift, 2)];
-        if (phase === "descending") return [DESCENDING, round(ride.dropTime, 2), round(pallet.lift, 2)];
-        if (!pallet.landed) return null;
+        if (!pallet.landed) return [DESCENDING, round(ride.dropTime, 2), round(pallet.lift, 2)];
         const [lat, lon, alt] = pallet.lla;
         return [LANDED, round(pallet.time, 2), round(pallet.lift, 2), round(lat, 7), round(lon, 7), round(alt, 2), ...pallet.htr.map((v) => round(v, 2))];
     }
@@ -618,7 +767,17 @@
         // 搭乗中と降下中は、自機の物理演算を止める(計器の更新だけ行う)
         const origTick = flight.tick;
         flight.tick = function (dt, ms, now) {
-            if (!carried()) return origTick.apply(this, arguments);
+            if (!carried()) {
+                if (!guard) return origTick.apply(this, arguments);
+                if (guard.holdUntil) {
+                    try { holdCar(); flight.setAnimationValues(dt, now); } catch (e) { warn("見張りを中止しました:", e); guard = null; }
+                    return;
+                }
+                // 座標が壊れると本体の処理が途中で止まるので、その場合も見張りが置き直せるようにする
+                try { origTick.apply(this, arguments); } catch (e) { warn("GeoFSの物理演算でエラー:", e); }
+                try { watchCar(); } catch (e) { warn("見張りを中止しました:", e); guard = null; }
+                return;
+            }
             if (weather.atmosphere && weather.atmosphere.update) weather.atmosphere.update(own().llaLocation[2]);
             flight.setAnimationValues(dt, now);
         };
@@ -684,17 +843,9 @@
         // リセット(Rキー)・場所の移動・機体の変更をしたら、搭乗や降下を終わらせてパレットも片付ける
         const origFlyTo = geofs.flyTo;
         geofs.flyTo = function (to) {
-            if (to && (carried() || pallet)) release("");
+            guard = null;
+            if (to && carried()) release("");
             return origFlyTo.apply(this, arguments);
-        };
-
-        // 着地後のパレットの床を、車輪が乗れる高さとして扱う
-        const origCollision = geofs.getCollisionResult;
-        if (origCollision) geofs.getCollisionResult = function (lla, worldPosition, collision, point) {
-            const result = origCollision.apply(this, arguments);
-            const deck = pallet && pallet.landed && point && point.part ? pallet.deckAltitudeAt(lla) : null;
-            if (deck === null || !(deck > result.location[2])) return result;
-            return Object.assign({}, result, { location: [result.location[0], result.location[1], deck] });
         };
     }
 
@@ -734,8 +885,8 @@
             const inst = own(), height = Math.max(0, Math.round(inst.llaLocation[2] - (geofs.groundElevation || 0)));
             const state = "対地高度 " + height + "m / 速度 " + Math.round(inst.groundSpeed * 1.9438) + "kt";
             const title = phase === "boarding" ? ride.name + " の機体へ移動しています…"
-                : phase === "riding" ? ride.name + " / " + ride.aircraft + " に搭乗中" : phase === "exiting" ? "投下!" : "降下中";
-            text.textContent = title + (phase === "boarding" ? "" : "\n" + state);
+                : phase === "riding" ? ride.name + " / " + ride.aircraft + " に搭乗中" : phase === "exiting" ? "投下!" : phase === "descending" ? "降下中" : "着地しました";
+            text.textContent = title + (phase === "boarding" || phase === "landed" ? "" : "\n" + state);
         };
         setInterval(refresh, 200);
         return (next) => { message = next; until = Date.now() + 6000; refresh(); };
