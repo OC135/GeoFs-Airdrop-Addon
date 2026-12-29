@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Airdrop
 // @namespace    https://github.com/OC135/geofs-airdrop
-// @version      1.4.2
+// @version      1.5.0
 // @description  ほかのプレイヤーの機体に搭乗し、投下ボタンで自機をパレットごと空中投下する。パラシュートで降下し、着地するとパラシュートが前後に倒れて消える。このアドオンを入れている人どうしは、相手のパラシュートも見える
 // @match        https://geo-fs.com/geofs.php*
 // @match        https://*.geo-fs.com/geofs.php*
@@ -215,7 +215,9 @@
         inst.place(lla.slice(0, 3), htr.slice(0, 3));
         inst.object3d.compute(inst.llaLocation);
         inst.render();
-        body.updateInertiaTensor();
+        // GeoFS 4 は毎回ここで慣性を計算し直すが、3.9 の同じ名前の関数は、向きによって値をマイナスにしてしまい、
+        // 地面に触れるたびに回転が加速する。3.9 では本体も使っていないので呼ばない
+        if (geofs.version >= 4) body.updateInertiaTensor();
         body.clearForces();
         body.v_linearVelocity = velocity.slice();
         body.v_prevLinearVelocity = velocity.slice();
@@ -241,13 +243,15 @@
     // 追尾カメラの距離。車両のカメラは近すぎて機体の中に入るため、搭乗中と降下中だけ離す
     const zoom = {
         saved: null,
-        modes: () => ["follow", ...(geofs.camera.stationModes || [])].map((n) => geofs.camera.definitions[n]).filter((d) => d && d.distanceCurrent),
+        // 距離を持つ項目の名前は、GeoFS 4 が distanceCurrent、3.9 が distance
+        keyOf: (mode) => (mode.distanceCurrent !== undefined ? "distanceCurrent" : "distance"),
+        modes() { return ["follow", ...(geofs.camera.stationModes || [])].map((n) => geofs.camera.definitions[n]).filter((d) => d && d[this.keyOf(d)]); },
         set(distance) {
-            if (!this.saved) this.saved = this.modes().map((d) => [d, d.distanceCurrent]);
-            this.modes().forEach((d) => { d.distanceCurrent = Math.max(distance, this.saved.find((s) => s[0] === d)?.[1] || 0); });
+            if (!this.saved) this.saved = this.modes().map((mode) => ({ mode, key: this.keyOf(mode), distance: mode[this.keyOf(mode)] }));
+            this.saved.forEach((s) => { s.mode[s.key] = Math.max(distance, s.distance); });
         },
         restore() {
-            (this.saved || []).forEach(([d, distance]) => { d.distanceCurrent = distance; });
+            (this.saved || []).forEach((s) => { s.mode[s.key] = s.distance; });
             this.saved = null;
         },
     };
@@ -435,7 +439,8 @@
         // 地形データの継ぎ目(縦・横・斜め)の真上では高さを取れないことがあるので、そのときは約1mずらして調べ直す
         for (const [north, east] of [[0, 0], [1e-5, 0], [0, 1e-5], [-1e-5, -2e-5]]) {
             const point = Cesium.Cartographic.fromDegrees(lla[1] + east, lla[0] + north, Math.max(lla[2], 1));
-            const height = geofs.api.gts ? geofs.api.gts.getHeight(point, scene) : scene.globe.getHeight(point);
+                const tiles = geofs.api.gts || geofs.api.googleTileset;   // Googleの3Dタイルを使っているとき(4 / 3.9)
+            const height = tiles ? tiles.getHeight(point, scene) : scene.globe.getHeight(point);
             if (typeof height === "number" && height > -1000) return height;
         }
         return null;
@@ -610,7 +615,9 @@
         inst.brakesOn = false;
         if (inst.engine.on) return;
         const starter = controls.setters && controls.setters.setEngines;
-        if (starter && starter.set) starter.set(); else inst.startEngines();
+        if (starter && starter.set) starter.set();              // GeoFS 4
+        else if (inst.startEngine) inst.startEngine();          // GeoFS 3.9
+        else inst.engine.on = true;
     }
 
     /* ------------------------------------------------------------------ *
